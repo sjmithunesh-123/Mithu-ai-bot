@@ -37,11 +37,11 @@ workflows:
           wrapper = Path(sys.argv[1])
           contents, replacements = re.subn(
               r"gradle-[0-9]+(?:\.[0-9]+)*-(?:bin|all)\.zip",
-              "gradle-9.3.1-all.zip",
+              "gradle-9.5.0-all.zip",
               wrapper.read_text(encoding="utf-8"),
           )
           if replacements != 1:
-              raise SystemExit("Could not set the Gradle wrapper to version 9.3.1.")
+              raise SystemExit("Could not set the Gradle wrapper to version 9.5.0.")
           wrapper.write_text(contents, encoding="utf-8")
           PY
           fi

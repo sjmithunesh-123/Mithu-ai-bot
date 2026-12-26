@@ -88,8 +88,9 @@ The repository-root `codemagic.yaml` runs Flutter analysis and tests, then
 builds a debug APK plus release APK/AAB artifacts on pushes to `main`. It
 creates the missing Gradle wrapper files in the build workspace, so no
 machine-specific `local.properties` or generated wrapper files need to be
-committed. The CI build uses Gradle 9.3.1, Android Gradle Plugin 8.13.2,
-Kotlin Gradle Plugin 2.3.21, and explicitly selects JDK 17 for Flutter.
+committed. The CI build uses Gradle 9.5.0, Android Gradle Plugin 9.1.1,
+and explicitly selects JDK 17 for Flutter. AGP 9.1.1 supplies built-in Kotlin,
+so the Android app does not apply a separate Kotlin Gradle plugin.
 
 The debug APK is debug-signed for installation testing. Release APK/AAB
 artifacts are not configured for store distribution until an Android keystore
