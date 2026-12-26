@@ -2,7 +2,7 @@ workflows:
   android-mobile:
     name: MITHU AI BOT Android
     max_build_duration: 120
-    instance_type: linux_x2
+    instance_type: mac_mini_m2
     environment:
       flutter: stable
       java: 17
@@ -29,8 +29,21 @@ workflows:
             install -m 0755 android/gradlew "$android_dir/gradlew"
             cp android/gradle/wrapper/gradle-wrapper.jar "$android_dir/gradle/wrapper/"
             cp android/gradle/wrapper/gradle-wrapper.properties "$android_dir/gradle/wrapper/"
-            sed -i -E 's#gradle-[0-9]+(\.[0-9]+)*-(bin|all)\.zip#gradle-8.9-bin.zip#' \
-              "$android_dir/gradle/wrapper/gradle-wrapper.properties"
+            python3 - "$android_dir/gradle/wrapper/gradle-wrapper.properties" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          wrapper = Path(sys.argv[1])
+          contents, replacements = re.subn(
+              r"gradle-[0-9]+(?:\.[0-9]+)*-(?:bin|all)\.zip",
+              "gradle-8.9-bin.zip",
+              wrapper.read_text(encoding="utf-8"),
+          )
+          if replacements != 1:
+              raise SystemExit("Could not set the Gradle wrapper to version 8.9.")
+          wrapper.write_text(contents, encoding="utf-8")
+          PY
           fi
       - name: Install Flutter dependencies
         script: |
