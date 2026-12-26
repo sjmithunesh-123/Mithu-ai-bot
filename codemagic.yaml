@@ -1,0 +1,55 @@
+workflows:
+  android-mobile:
+    name: MITHU AI BOT Android
+    max_build_duration: 120
+    instance_type: linux_x2
+    environment:
+      flutter: stable
+      java: 17
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+    scripts:
+      - name: Prepare Gradle wrapper
+        script: |
+          set -euo pipefail
+          android_dir="$CM_BUILD_DIR/mobile/android"
+          if [ ! -f "$android_dir/gradlew" ] ||
+             [ ! -f "$android_dir/gradle/wrapper/gradle-wrapper.jar" ] ||
+             [ ! -f "$android_dir/gradle/wrapper/gradle-wrapper.properties" ]; then
+            scaffold="$(mktemp -d)"
+            trap 'rm -rf "$scaffold"' EXIT
+            cd "$scaffold"
+            flutter create --platforms=android --org com.mithu --project-name mithu_ai_bot .
+            mkdir -p "$android_dir/gradle/wrapper"
+            install -m 0755 android/gradlew "$android_dir/gradlew"
+            cp android/gradle/wrapper/gradle-wrapper.jar "$android_dir/gradle/wrapper/"
+            cp android/gradle/wrapper/gradle-wrapper.properties "$android_dir/gradle/wrapper/"
+            sed -i -E 's#gradle-[0-9]+(\.[0-9]+)*-(bin|all)\.zip#gradle-8.9-bin.zip#' \
+              "$android_dir/gradle/wrapper/gradle-wrapper.properties"
+          fi
+      - name: Install Flutter dependencies
+        script: |
+          cd mobile
+          flutter pub get
+      - name: Analyze and test
+        script: |
+          cd mobile
+          flutter analyze
+          flutter test
+      - name: Build Android APKs
+        script: |
+          cd mobile
+          flutter build apk --debug
+          flutter build apk --release
+      - name: Build Android App Bundle
+        script: |
+          cd mobile
+          flutter build appbundle --release
+    artifacts:
+      - mobile/build/app/outputs/flutter-apk/*.apk
+      - mobile/build/app/outputs/bundle/release/*.aab

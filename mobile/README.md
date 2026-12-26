@@ -81,3 +81,16 @@ into this project's `android/` folder, then remove the temporary scaffold.
 Retain this project's custom `MainActivity.kt`, manifest, network security
 configuration, and app Gradle files. `local.properties` is machine-specific
 and must not be committed.
+
+## Codemagic
+
+The repository-root `codemagic.yaml` runs Flutter analysis and tests, then
+builds a debug APK plus release APK/AAB artifacts on pushes to `main`. It
+creates the missing Gradle wrapper files in the build workspace, so no
+machine-specific `local.properties` or generated wrapper files need to be
+committed.
+
+The debug APK is debug-signed for installation testing. Release APK/AAB
+artifacts are not configured for store distribution until an Android keystore
+is added to Codemagic and Gradle release signing is configured. Never commit a
+keystore or its passwords to this public repository.
