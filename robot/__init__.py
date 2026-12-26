@@ -1,0 +1,1 @@
+"""Robot companion state definitions."""
