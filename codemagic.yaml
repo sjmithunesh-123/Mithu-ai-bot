@@ -37,14 +37,19 @@ workflows:
           wrapper = Path(sys.argv[1])
           contents, replacements = re.subn(
               r"gradle-[0-9]+(?:\.[0-9]+)*-(?:bin|all)\.zip",
-              "gradle-8.9-bin.zip",
+              "gradle-9.3.1-all.zip",
               wrapper.read_text(encoding="utf-8"),
           )
           if replacements != 1:
-              raise SystemExit("Could not set the Gradle wrapper to version 8.9.")
+              raise SystemExit("Could not set the Gradle wrapper to version 9.3.1.")
           wrapper.write_text(contents, encoding="utf-8")
           PY
           fi
+      - name: Select Java 17 for Flutter
+        script: |
+          java_home="$(/usr/libexec/java_home -v 17)"
+          flutter config --jdk-dir="$java_home"
+          "$java_home/bin/java" -version
       - name: Install Flutter dependencies
         script: |
           cd mobile
