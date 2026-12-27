@@ -37,7 +37,7 @@ def get_image_config() -> dict:
     image_cfg = cfg.get("image_generation") if isinstance(cfg.get("image_generation"), dict) else {}
     return {
         "provider": env_or_config("JARVIS_IMAGE_PROVIDER", "image_provider",
-                                  str(image_cfg.get("provider") or "gemini")),
+                                  str(image_cfg.get("provider") or "automatic1111")),
         "gemini_api_key": env_or_config("GOOGLE_API_KEY", "gemini_api_key"),
         "openai_api_key": env_or_config("OPENAI_API_KEY", "openai_api_key"),
         "openai_base_url": env_or_config("OPENAI_BASE_URL", "openai_base_url",
@@ -46,12 +46,19 @@ def get_image_config() -> dict:
                                             "gpt-image-1"),
         "stability_api_key": env_or_config("STABILITY_API_KEY", "stability_api_key"),
         "automatic1111_url": env_or_config("AUTOMATIC1111_URL", "automatic1111_url",
-                                           "http://127.0.0.1:7860"),
+                                           ""),
+        "automatic1111_model": env_or_config(
+            "AUTOMATIC1111_MODEL", "automatic1111_model"
+        ),
         "output_dir": str(image_cfg.get("output_dir") or ""),
         "daily_limit": int(image_cfg.get("daily_limit") or 20),
     }
 
 
 def get_ai_provider() -> str:
-    return env_or_config("JARVIS_AI_PROVIDER", "coding_provider",
-                         str(get_config().get("sidecar_provider") or ""))
+    provider = env_or_config(
+        "JARVIS_AI_PROVIDER",
+        "coding_provider",
+        str(get_config().get("sidecar_provider") or ""),
+    )
+    return "" if provider.lower() in ("gemini", "google", "google-gemini") else provider

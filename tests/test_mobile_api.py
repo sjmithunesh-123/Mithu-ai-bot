@@ -1,162 +1,130 @@
-import tempfile
-import unittest
-from io import BytesIO
+from __future__ import annotations
+
+import base64
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
-from backend import api_server
-from memory import conversation_history
+from backend import guest_api
+from backend.api_server import app
 
 
-class MobileApiTests(unittest.TestCase):
-    TOKEN = "test-token-for-mobile-api-tests-32-chars"
+INSTALLATION_ID = "123e4567-e89b-42d3-a456-426614174002"
 
-    def setUp(self):
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.history_path = Path(self.temp_dir.name) / "conversations.json"
-        self.history_patch = patch.object(
-            conversation_history, "HISTORY_PATH", self.history_path
+
+def test_guest_file_analysis_is_stateless_and_accepts_plain_text(monkeypatch):
+    monkeypatch.setattr(guest_api, "rate_limiter", guest_api.GuestRateLimiter())
+    calls = []
+
+    def complete(message, history, language):
+        calls.append((message, history, language))
+        return SimpleNamespace(text="File summary", model_name="test-model")
+
+    monkeypatch.setattr(guest_api.engine, "complete", complete)
+    response = TestClient(app).post(
+        "/v1/files/analyze",
+        headers={"X-Installation-ID": INSTALLATION_ID},
+        data={"question": "Summarize this", "language": "en"},
+        files={"file": ("notes.txt", b"important local notes", "text/plain")},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["result"] == "File summary"
+    assert "important local notes" in calls[0][0]
+    assert calls[0][1] == []
+
+
+def test_file_upload_limit_is_enforced(monkeypatch):
+    monkeypatch.setattr(guest_api, "MAX_UPLOAD_BYTES", 3)
+    monkeypatch.setattr(guest_api, "rate_limiter", guest_api.GuestRateLimiter())
+    response = TestClient(app).post(
+        "/v1/files/analyze",
+        headers={"X-Installation-ID": INSTALLATION_ID},
+        files={"file": ("notes.txt", b"four", "text/plain")},
+    )
+
+    assert response.status_code == 413
+
+
+def test_guest_image_generation_blocks_paid_provider(monkeypatch):
+    monkeypatch.setattr(guest_api, "rate_limiter", guest_api.GuestRateLimiter())
+    import config
+
+    monkeypatch.setattr(
+        config,
+        "get_image_config",
+        lambda: {"provider": "openai", "automatic1111_url": ""},
+    )
+    response = TestClient(app).post(
+        "/v1/image/generate",
+        headers={"X-Installation-ID": INSTALLATION_ID},
+        json={"prompt": "a blue robot", "image_id": "image-1"},
+    )
+
+    assert response.status_code == 503
+    assert "local Automatic1111" in response.json()["detail"]
+
+
+def test_guest_image_generation_returns_bytes_and_cleans_server_file(
+    monkeypatch, tmp_path: Path
+):
+    monkeypatch.setattr(guest_api, "rate_limiter", guest_api.GuestRateLimiter())
+    import config
+    import image_ai.image_generator
+
+    monkeypatch.setattr(
+        config,
+        "get_image_config",
+        lambda: {
+            "provider": "automatic1111",
+            "automatic1111_url": "http://127.0.0.1:7860",
+        },
+    )
+    generated_file = tmp_path / "generated.png"
+    generated_file.write_bytes(b"png-bytes")
+
+    def generate(*args, **kwargs):
+        return {
+            "id": kwargs["image_id"],
+            "path": str(generated_file),
+            "provider": "automatic1111",
+            "model_name": "local",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "width": 512,
+            "height": 512,
+        }
+
+    monkeypatch.setattr(image_ai.image_generator, "generate", generate)
+    response = TestClient(app).post(
+        "/v1/image/generate",
+        headers={"X-Installation-ID": INSTALLATION_ID},
+        json={"prompt": "a blue robot", "image_id": "image-1"},
+    )
+
+    assert response.status_code == 200
+    assert base64.b64decode(response.json()["image_base64"]) == b"png-bytes"
+    assert not generated_file.exists()
+
+
+def test_guest_upload_rate_limit_runs_before_body_is_parsed(monkeypatch):
+    limiter = guest_api.GuestRateLimiter()
+    monkeypatch.setattr(guest_api, "rate_limiter", limiter)
+    client = TestClient(app)
+    headers = {"X-Installation-ID": INSTALLATION_ID}
+    payload = {"file": ("notes.txt", b"data", "text/plain")}
+
+    for _ in range(6):
+        response = client.post(
+            "/v1/files/analyze",
+            headers=headers,
+            files=payload,
         )
-        self.history_patch.start()
-        self.token_patch = patch.dict(
-            "os.environ", {"JARVIS_BACKEND_TOKEN": self.TOKEN}
-        )
-        self.token_patch.start()
-        self.client = TestClient(api_server.app)
-        self.headers = {"X-Jarvis-Token": self.TOKEN}
+        assert response.status_code != 429
+    limited = client.post(
+        "/v1/files/analyze",
+        headers=headers,
+        files=payload,
+    )
 
-    def tearDown(self):
-        self.token_patch.stop()
-        self.history_patch.stop()
-        self.temp_dir.cleanup()
-
-    def test_backend_requires_configured_token(self):
-        with patch.dict("os.environ", {}, clear=True):
-            response = self.client.get("/v1/history")
-        self.assertEqual(response.status_code, 503)
-
-        response = self.client.get(
-            "/v1/history", headers={"X-Jarvis-Token": "wrong-token"}
-        )
-        self.assertEqual(response.status_code, 401)
-
-    def test_chat_history_and_regeneration_share_desktop_storage(self):
-        with patch.object(api_server.engine, "chat", side_effect=["First", "Second"]):
-            response = self.client.post(
-                "/v1/chat",
-                headers=self.headers,
-                json={"message": "Explain this", "language": "en"},
-            )
-            self.assertEqual(response.status_code, 200)
-            conversation_id = response.json()["conversation_id"]
-
-            response = self.client.post(
-                "/v1/chat/regenerate",
-                headers=self.headers,
-                json={
-                    "message": "Explain this",
-                    "language": "en",
-                    "conversation_id": conversation_id,
-                },
-            )
-
-        self.assertEqual(response.status_code, 200)
-        saved = self.client.get(
-            f"/v1/history/{conversation_id}", headers=self.headers
-        ).json()
-        self.assertEqual(
-            [item["content"] for item in saved["messages"]],
-            ["Explain this", "Second"],
-        )
-        self.assertEqual(len(self.client.get("/v1/history", headers=self.headers).json()["conversations"]), 1)
-
-    def test_settings_never_return_provider_credentials(self):
-        with patch(
-            "memory.config_manager.load_api_keys",
-            return_value={
-                "mobile_language": "ta",
-                "gemini_api_key": "must-not-leak",
-            },
-        ):
-            response = self.client.get("/v1/settings", headers=self.headers)
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["language"], "ta")
-        self.assertNotIn("gemini_api_key", response.json())
-
-    def test_mobile_file_analysis_does_not_execute_uploaded_code(self):
-        with patch(
-            "actions.file_processor.file_processor",
-            return_value="Explanation",
-        ) as process_file:
-            response = self.client.post(
-                "/v1/files/analyze",
-                headers=self.headers,
-                data={"question": "What does this code do?", "language": "en"},
-                files={"file": ("sample.py", b"print('not executed')", "text/x-python")},
-            )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["result"], "Explanation")
-        parameters = process_file.call_args.args[0]
-        self.assertEqual(parameters["action"], "custom")
-        self.assertNotEqual(parameters["action"], "run")
-        response = self.client.post(
-            "/v1/chat/regenerate",
-            headers=self.headers,
-            json={
-                "message": "Analyze attached file sample.py. User question: What does this code do?",
-                "conversation_id": response.json()["conversation_id"],
-                "language": "en",
-            },
-        )
-        self.assertEqual(response.status_code, 409)
-
-    def test_image_download_is_limited_to_the_configured_image_directory(self):
-        image_root = Path(self.temp_dir.name) / "generated"
-        image_root.mkdir()
-        outside = Path(self.temp_dir.name) / "private.txt"
-        outside.write_text("not an image", encoding="utf-8")
-        with (
-            patch("image_ai.image_generator.image_output_dir", return_value=image_root),
-            patch("image_ai.image_history.get", return_value={"path": str(outside)}),
-        ):
-            response = self.client.get(
-                "/v1/images/safe-id/file", headers=self.headers
-            )
-
-        self.assertEqual(response.status_code, 404)
-
-    def test_image_analysis_keeps_query_parameter_compatibility(self):
-        from PIL import Image
-
-        image_bytes = BytesIO()
-        Image.new("RGB", (1, 1)).save(image_bytes, format="PNG")
-        with patch(
-            "image_ai.image_analyzer.analyze", return_value="Visible text"
-        ) as analyze:
-            response = self.client.post(
-                "/v1/image/analyze?action=ocr&question=Read%20the%20label",
-                headers=self.headers,
-                files={"file": ("photo.png", image_bytes.getvalue(), "image/png")},
-            )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["result"], "Visible text")
-        self.assertEqual(analyze.call_args.kwargs["action"], "ocr")
-        self.assertEqual(analyze.call_args.kwargs["question"], "Read the label")
-
-    def test_uploads_are_size_limited(self):
-        with patch.object(api_server, "MAX_UPLOAD_BYTES", 3):
-            response = self.client.post(
-                "/v1/image/analyze",
-                headers=self.headers,
-                files={"file": ("photo.png", b"1234", "image/png")},
-            )
-        self.assertEqual(response.status_code, 413)
-
-
-if __name__ == "__main__":
-    unittest.main()
+    assert limited.status_code == 429

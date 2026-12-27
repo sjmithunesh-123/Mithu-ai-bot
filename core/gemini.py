@@ -84,6 +84,8 @@ _KEY_FILE = _BASE / "config" / "api_keys.json"
 FAST = "fast"      # short classification, extraction, one-line decisions
 SMART = "smart"    # reasoning, generation, long documents, images
 SEARCH = "search"  # grounded search — REST only, see below
+FREE_TEXT = "free_text"  # chatbot models documented with free-tier text access
+FREE_TEXT_MODELS = ("gemini-3.5-flash-lite", "gemini-3.6-flash")
 
 # A rung that means "ask the Live model instead", through a short throwaway
 # session rather than the REST text API.
@@ -166,6 +168,7 @@ PROVIDER_PREFIX = "prov:"
 # each before reaching one that answers. They stay on the ladder because keys
 # created before their retirement can still use them.
 _LADDERS = {
+    FREE_TEXT: FREE_TEXT_MODELS,
     FAST: (LIVE,
            "gemini-3.5-flash-lite", "gemini-flash-lite-latest",
            "gemini-3.1-flash-lite", "gemini-3.5-flash",
@@ -376,14 +379,15 @@ def _cooling(model: str) -> bool:
 
 
 def api_key(refresh: bool = False) -> str:
-    """The Gemini key from config/api_keys.json. Cached; never raises."""
+    """The Gemini key from GOOGLE_API_KEY or the app settings file. Cached."""
     global _cached_key
     with _key_lock:
         if _cached_key is not None and not refresh:
             return _cached_key
         try:
-            data = json.loads(_KEY_FILE.read_text(encoding="utf-8"))
-            new_key = str(data.get("gemini_api_key") or "")
+            from memory.config_manager import get_gemini_key
+
+            new_key = str(get_gemini_key() or "")
         except Exception:
             new_key = ""
         if _cached_key is not None and new_key != _cached_key:
@@ -647,7 +651,7 @@ def _provider_rungs(tier: str) -> tuple[str, ...]:
     it, which is worse than saying it cannot search. The same reasoning already
     keeps the Live rung off that ladder.
     """
-    if tier == SEARCH:
+    if tier in (SEARCH, FREE_TEXT):
         return ()
     pid, _ = _provider_settings()
     return (PROVIDER_PREFIX + pid,) if pid else ()
@@ -713,7 +717,8 @@ def _provider_call(model: str, contents, config, timeout_ms: int):
 
 def call(contents, tier: str = FAST, config=None,
          timeout_ms: int = DEFAULT_TIMEOUT_MS, key: str = "",
-         provider: str = "", vision: bool = False, extra_body: dict | None = None):
+         provider: str = "", vision: bool = False, extra_body: dict | None = None,
+         return_model: bool = False):
     """Run one generation, walking the ladder until one answers.
 
     `vision=True`: the request IS a picture (plugins written for Torvis pass
@@ -790,16 +795,18 @@ def call(contents, tier: str = FAST, config=None,
             if model == LIVE:
                 reply = _live_call(contents, config, timeout_ms, resolved_key)
                 if reply is not None:
-                    return reply
+                    return (reply, model) if return_model else reply
                 raise RuntimeError("the Live turn came back empty")
             if model.startswith(PROVIDER_PREFIX):
-                return _provider_call(model, contents, config, timeout_ms)
-            if cl is None:
-                cl = client(timeout_ms=timeout_ms, key=resolved_key)
-            kwargs = {"model": model, "contents": contents}
-            if config is not None:
-                kwargs["config"] = config
-            return cl.models.generate_content(**kwargs)
+                response = _provider_call(model, contents, config, timeout_ms)
+            else:
+                if cl is None:
+                    cl = client(timeout_ms=timeout_ms, key=resolved_key)
+                kwargs = {"model": model, "contents": contents}
+                if config is not None:
+                    kwargs["config"] = config
+                response = cl.models.generate_content(**kwargs)
+            return (response, model) if return_model else response
         except Exception as e:
             msg = str(e)
             if is_key_error(msg) and not model.startswith(PROVIDER_PREFIX):

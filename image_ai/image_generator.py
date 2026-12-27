@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import base64
+from io import BytesIO
 import os
+import re
 import sys
+import uuid
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlsplit
 
 import httpx
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from config import get_image_config
 from image_ai.image_history import add as add_history, count_today
@@ -23,6 +27,9 @@ ASPECTS = {
     "3:4": (864, 1152),
     "2:3": (800, 1200),
 }
+GEMINI_IMAGE_MODEL = "gemini-nano-banana-3"
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_IMAGE_PIXELS = 40_000_000
 
 
 class ImageGenerationError(RuntimeError):
@@ -35,9 +42,15 @@ def _base_dir() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-def _output_dir(config: dict) -> Path:
+def _output_dir(config: dict, owner_id: str | None = None) -> Path:
     configured = str(config.get("output_dir") or "").strip()
     directory = Path(configured).expanduser() if configured else _base_dir() / "generated_images"
+    if owner_id is not None:
+        try:
+            owner_folder = uuid.UUID(owner_id).hex
+        except (ValueError, AttributeError) as exc:
+            raise ImageGenerationError("The image owner ID is invalid.") from exc
+        directory = directory / "users" / owner_folder
     directory.mkdir(parents=True, exist_ok=True)
     return directory
 
@@ -63,42 +76,86 @@ def _enhance_prompt(prompt: str, style: str) -> str:
 
 
 def _save_bytes(directory: Path, content: bytes, suffix: str = "png") -> Path:
-    import time
-    path = directory / f"jarvis_{int(time.time() * 1000)}.{suffix}"
+    path = directory / f"jarvis_{uuid.uuid4().hex}.{suffix}"
     path.write_bytes(content)
     return path
 
 
+def _automatic1111_base_url(cfg: dict) -> str:
+    url = str(cfg.get("automatic1111_url") or "").strip().rstrip("/")
+    parsed = urlsplit(url)
+    local_http = parsed.scheme == "http" and parsed.hostname in {
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    }
+    if (
+        parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or not parsed.hostname
+        or not (parsed.scheme == "https" or local_http)
+    ):
+        raise ImageGenerationError(
+            "Set AUTOMATIC1111_URL to a local HTTP endpoint or a trusted HTTPS endpoint."
+        )
+    return url
+
+
 def _gemini_generate(prompt: str, width: int, height: int, cfg: dict) -> bytes:
-    key = cfg["gemini_api_key"]
+    key = cfg.get("gemini_api_key", "")
     if not key:
         raise ImageGenerationError(
-            "Gemini image generation needs a Gemini API key or JARVIS_IMAGE_PROVIDER set.")
+            "Gemini image generation is a paid provider. Configure GOOGLE_API_KEY to enable it."
+        )
     from google import genai
-    from google.genai import types
+    from google.genai import errors, types
 
-    client = genai.Client(api_key=key)
-    config = types.GenerateImagesConfig(
-        number_of_images=1,
-        aspect_ratio=_aspect_from_size(width, height),
+    client = genai.Client(
+        api_key=key,
+        http_options=types.HttpOptions(timeout=180_000),
     )
-    response = client.models.generate_images(
-        model="imagen-4.0-generate-001",
-        prompt=prompt,
-        config=config,
+    config = types.GenerateContentConfig(
+        response_modalities=["TEXT", "IMAGE"],
+        image_config=types.ImageConfig(
+            aspect_ratio=_aspect_from_size(width, height),
+            output_mime_type="image/png",
+        ),
     )
-    for generated in getattr(response, "generated_images", []) or []:
-        image = getattr(generated, "image", None)
-        data = getattr(image, "image_bytes", None)
-        if data:
-            return bytes(data)
+    try:
+        response = client.models.generate_content(
+            model=GEMINI_IMAGE_MODEL,
+            contents=prompt,
+            config=config,
+        )
+    except errors.APIError as exc:
+        status = getattr(exc, "code", None)
+        if status == 429:
+            detail = "Gemini image generation quota is unavailable. Check the paid API account."
+        elif status in {401, 403}:
+            detail = "Gemini rejected the image-generation credentials."
+        else:
+            detail = "Gemini image generation failed. Check the provider model and account."
+        raise ImageGenerationError(detail) from exc
+    for candidate in getattr(response, "candidates", []) or []:
+        content = getattr(candidate, "content", None)
+        for part in getattr(content, "parts", []) or []:
+            inline_data = getattr(part, "inline_data", None)
+            data = getattr(inline_data, "data", None)
+            if isinstance(data, bytes) and data:
+                return data
+            if isinstance(data, str) and data:
+                return base64.b64decode(data, validate=True)
     raise ImageGenerationError("Gemini returned no image data.")
 
 
 def _openai_generate(prompt: str, width: int, height: int, cfg: dict) -> bytes:
-    key = cfg["openai_api_key"]
+    key = cfg.get("openai_api_key", "")
     if not key:
-        raise ImageGenerationError("OpenAI image generation needs OPENAI_API_KEY.")
+        raise ImageGenerationError(
+            "OpenAI image generation is a paid provider. Configure OPENAI_API_KEY to enable it."
+        )
     base = cfg["openai_base_url"].rstrip("/")
     size = _openai_size(width, height)
     response = httpx.post(
@@ -110,7 +167,7 @@ def _openai_generate(prompt: str, width: int, height: int, cfg: dict) -> bytes:
     )
     if response.status_code >= 400:
         raise ImageGenerationError(
-            f"Image provider returned HTTP {response.status_code}: {response.text[:300]}"
+            f"OpenAI rejected the image request (HTTP {response.status_code})."
         )
     data = response.json()
     item = (data.get("data") or [{}])[0]
@@ -126,19 +183,35 @@ def _openai_generate(prompt: str, width: int, height: int, cfg: dict) -> bytes:
 
 def _automatic1111_generate(prompt: str, width: int, height: int, cfg: dict) -> bytes:
     response = httpx.post(
-        f"{cfg['automatic1111_url'].rstrip('/')}/sdapi/v1/txt2img",
+        f"{_automatic1111_base_url(cfg)}/sdapi/v1/txt2img",
         json={"prompt": prompt, "width": width, "height": height, "steps": 24,
               "cfg_scale": 7.0, "sampler_name": "Euler a"},
-        timeout=300.0,
+        timeout=httpx.Timeout(300.0, connect=8.0),
     )
     if response.status_code >= 400:
         raise ImageGenerationError(
-            f"Automatic1111 returned HTTP {response.status_code}: {response.text[:300]}"
+            f"Automatic1111 rejected the request (HTTP {response.status_code})."
         )
     images = response.json().get("images") or []
     if not images:
         raise ImageGenerationError("Automatic1111 returned no image.")
     return base64.b64decode(images[0].split(",", 1)[-1])
+
+
+def interrupt_automatic1111(cfg: dict) -> None:
+    try:
+        response = httpx.post(
+            f"{_automatic1111_base_url(cfg)}/sdapi/v1/interrupt",
+            timeout=httpx.Timeout(8.0, connect=3.0),
+        )
+    except httpx.TimeoutException as exc:
+        raise ImageGenerationError("Automatic1111 did not confirm the interrupt request.") from exc
+    except httpx.RequestError as exc:
+        raise ImageGenerationError("Automatic1111 could not be reached to interrupt generation.") from exc
+    if response.status_code >= 400:
+        raise ImageGenerationError(
+            f"Automatic1111 rejected the interrupt request (HTTP {response.status_code})."
+        )
 
 
 def _stability_generate(prompt: str, width: int, height: int, cfg: dict) -> bytes:
@@ -155,7 +228,7 @@ def _stability_generate(prompt: str, width: int, height: int, cfg: dict) -> byte
     )
     if response.status_code >= 400:
         raise ImageGenerationError(
-            f"Stability returned HTTP {response.status_code}: {response.text[:300]}"
+            f"Stability rejected the request (HTTP {response.status_code})."
         )
     return response.content
 
@@ -181,29 +254,52 @@ def generate(
     *,
     style: str = "",
     aspect_ratio: str = "1:1",
+    resolution: str = "standard",
     width: int = 0,
     height: int = 0,
     progress: Callable[[str], None] | None = None,
+    owner_id: str | None = None,
+    image_id: str = "",
+    record_history: bool = True,
 ) -> dict:
     prompt = str(prompt or "").strip()
     if not prompt:
         raise ImageGenerationError("Image prompt is empty.")
+    if aspect_ratio not in ASPECTS:
+        raise ImageGenerationError("Choose a supported image aspect ratio.")
+    if resolution not in {"standard", "high"}:
+        raise ImageGenerationError("Choose a supported image resolution.")
+    if image_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", image_id):
+        raise ImageGenerationError("The image ID is invalid.")
+    if owner_id is not None and record_history:
+        raise ImageGenerationError(
+            "User-owned image generation cannot write to shared local history."
+        )
 
     cfg = get_image_config()
     limit = max(1, int(cfg.get("daily_limit") or 20))
-    if count_today() >= limit:
+    if owner_id is None and count_today() >= limit:
         raise ImageGenerationError(
             f"The daily image generation limit of {limit} has been reached.")
 
+    provider = str(cfg["provider"]).strip().lower()
+    if resolution == "high" and provider not in {"automatic1111", "local"}:
+        raise ImageGenerationError(
+            "High resolution is supported only by the local Automatic1111 provider."
+        )
     if width > 0 and height > 0:
-        width, height = min(width, 2048), min(height, 2048)
+        if width > 2048 or height > 2048:
+            raise ImageGenerationError("Image dimensions cannot exceed 2048 pixels.")
     else:
-        width, height = ASPECTS.get(aspect_ratio, ASPECTS["1:1"])
+        width, height = ASPECTS[aspect_ratio]
+    if resolution == "high":
+        scale = 2048 / max(width, height)
+        width = round(width * scale)
+        height = round(height * scale)
     enhanced = _enhance_prompt(prompt, style)
 
     if progress:
         progress("Preparing your image prompt")
-    provider = str(cfg["provider"]).lower()
     generators = {
         "gemini": _gemini_generate,
         "openai": _openai_generate,
@@ -218,18 +314,77 @@ def generate(
 
     if progress:
         progress(f"Generating with {provider}")
-    content = generator(enhanced, width, height, cfg)
+    if provider in {"automatic1111", "local"}:
+        _automatic1111_base_url(cfg)
+    try:
+        content = generator(enhanced, width, height, cfg)
+    except httpx.TimeoutException as exc:
+        raise ImageGenerationError(
+            f"{provider} image generation timed out. Check the provider and try again."
+        ) from exc
+    except httpx.RequestError as exc:
+        if provider in {"automatic1111", "local"}:
+            detail = (
+                "Automatic1111 is unreachable from the backend. Start it with its "
+                "API enabled and set AUTOMATIC1111_URL to an endpoint reachable by "
+                "the backend host."
+            )
+        else:
+            detail = f"The configured {provider} image provider is unreachable."
+        raise ImageGenerationError(detail) from exc
     if not content:
         raise ImageGenerationError("The image provider returned empty data.")
+    if len(content) > MAX_IMAGE_BYTES:
+        raise ImageGenerationError("The generated image exceeds the 20 MB storage limit.")
 
-    output = _output_dir(cfg)
-    path = _save_bytes(output, content)
+    output = _output_dir(cfg, owner_id)
     try:
-        with Image.open(path) as image:
+        with Image.open(BytesIO(content)) as image:
             width, height = image.size
-    except Exception:
-        pass
-    item = add_history(prompt, str(path), provider, width, height, style)
+            if width < 1 or height < 1 or width * height > MAX_IMAGE_PIXELS:
+                raise ImageGenerationError("The generated image dimensions are not supported.")
+            image.verify()
+        with Image.open(BytesIO(content)) as image:
+            image.load()
+            if image.mode not in {"RGB", "RGBA"}:
+                image = image.convert("RGBA" if "A" in image.getbands() else "RGB")
+            path = output / f"jarvis_{image_id or uuid.uuid4().hex}.png"
+            image.save(path, format="PNG", optimize=True)
+    except ImageGenerationError:
+        raise
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise ImageGenerationError(
+            "The provider response was not a valid supported image."
+        ) from exc
+    if path.stat().st_size > MAX_IMAGE_BYTES:
+        path.unlink(missing_ok=True)
+        raise ImageGenerationError("The generated PNG exceeds the 20 MB storage limit.")
+
+    model_name = {
+        "gemini": GEMINI_IMAGE_MODEL,
+        "openai": str(cfg.get("openai_image_model") or "gpt-image-1"),
+        "stability": "stable-image-core",
+        "automatic1111": str(cfg.get("automatic1111_model") or "Automatic1111"),
+        "local": str(cfg.get("automatic1111_model") or "Automatic1111"),
+    }[provider]
+    if record_history:
+        item = add_history(prompt, str(path), provider, width, height, style)
+    else:
+        from datetime import datetime, timezone
+
+        item = {
+            "id": image_id or uuid.uuid4().hex,
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "prompt": prompt[:4000],
+            "path": str(path),
+            "provider": provider,
+            "model_name": model_name,
+            "width": width,
+            "height": height,
+            "style": style,
+            "aspect_ratio": aspect_ratio,
+            "status": "completed",
+        }
     if progress:
         progress("Image ready")
     return item

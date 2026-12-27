@@ -116,7 +116,9 @@ def load_api_keys() -> dict:
     return {}
 
 def get_gemini_key() -> str | None:
-    return load_api_keys().get("gemini_api_key")
+    return os.getenv("GOOGLE_API_KEY", "").strip() or load_api_keys().get(
+        "gemini_api_key"
+    )
 
 def is_configured() -> bool:
     key = get_gemini_key()
