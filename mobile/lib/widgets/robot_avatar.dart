@@ -2,7 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
-enum RobotState { idle, listening, thinking, speaking, happy, error }
+enum RobotState { idle, listening, thinking, speaking, paused, happy, error }
 
 class RobotAvatar extends StatefulWidget {
   const RobotAvatar({super.key, required this.state});
@@ -49,22 +49,31 @@ class _RobotPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final scale = math.min(size.width / 320, size.height / 370);
     canvas.save();
-    canvas.translate((size.width - 320 * scale) / 2, (size.height - 370 * scale) / 2);
+    canvas.translate(
+        (size.width - 320 * scale) / 2, (size.height - 370 * scale) / 2);
     canvas.scale(scale);
 
     final breath = math.sin(phase * math.pi * 2) * 3;
     final glow = Paint()
       ..shader = const RadialGradient(
         colors: [Color(0x5537B7FF), Color(0x0037B7FF)],
-      ).createShader(const Rect.fromCircle(center: Offset(160, 188), radius: 145));
+      ).createShader(
+        Rect.fromCircle(
+          center: const Offset(160, 188),
+          radius: 145,
+        ),
+      );
     canvas.drawCircle(const Offset(160, 188), 145, glow);
 
     if (state == RobotState.listening || state == RobotState.thinking) {
       final ringPaint = Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = 2
-        ..color = const Color(0x664BBEFF).withOpacity(.45 + .4 * math.sin(phase * math.pi * 2).abs());
-      canvas.drawCircle(const Offset(160, 170), 128 + 5 * math.sin(phase * math.pi * 2), ringPaint);
+        ..color = const Color(0x664BBEFF).withValues(
+          alpha: .45 + .4 * math.sin(phase * math.pi * 2).abs(),
+        );
+      canvas.drawCircle(const Offset(160, 170),
+          128 + 5 * math.sin(phase * math.pi * 2), ringPaint);
     }
 
     final metal = Paint()
@@ -73,7 +82,8 @@ class _RobotPainter extends CustomPainter {
         end: Alignment.bottomRight,
         colors: [Color(0xFFFFFFFF), Color(0xFFD7E3F1), Color(0xFF9FB5CC)],
       ).createShader(const Rect.fromLTWH(40, 38, 240, 280));
-    final shadow = Paint()..color = const Color(0xFF020A15).withOpacity(.45);
+    final shadow = Paint()
+      ..color = const Color(0xFF020A15).withValues(alpha: .45);
     final blue = Paint()
       ..shader = const LinearGradient(
         colors: [Color(0xFF8BE5FF), Color(0xFF168BFF)],
@@ -156,7 +166,8 @@ class _RobotPainter extends CustomPainter {
     final blink = phase > .45 && phase < .50
         ? math.max(.1, 1 - (phase - .45) / .05)
         : 1.0;
-    final eyeHeight = ((state == RobotState.happy ? 27.0 : 35.0) * blink).toDouble();
+    final eyeHeight =
+        ((state == RobotState.happy ? 27.0 : 35.0) * blink).toDouble();
     final eyePaint = Paint()
       ..shader = const RadialGradient(
         colors: [Color(0xFFC9F5FF), Color(0xFF48C8FF), Color(0xFF1689F4)],
@@ -181,7 +192,8 @@ class _RobotPainter extends CustomPainter {
       ..strokeCap = StrokeCap.round;
     if (state == RobotState.speaking && (phase * 7).floor().isEven) {
       canvas.drawOval(
-        Rect.fromCenter(center: Offset(156, headTop + 126), width: 27, height: 15),
+        Rect.fromCenter(
+            center: Offset(156, headTop + 126), width: 27, height: 15),
         Paint()..color = const Color(0xFF4CCBFF),
       );
     } else {

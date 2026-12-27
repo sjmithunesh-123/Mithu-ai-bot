@@ -1,9 +1,9 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_tts/flutter_tts.dart';
 
 import '../services/api_service.dart';
+import '../services/voice_assistant_platform.dart';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({
@@ -13,6 +13,9 @@ class SettingsPage extends StatefulWidget {
     required this.onConnectionChanged,
     required this.onLanguageChanged,
     required this.onHistoryCleared,
+    this.themeMode = ThemeMode.dark,
+    this.onThemeModeChanged,
+    this.onOpenNavigation,
   });
 
   final ApiService api;
@@ -20,15 +23,16 @@ class SettingsPage extends StatefulWidget {
   final ValueChanged<ApiService> onConnectionChanged;
   final ValueChanged<String> onLanguageChanged;
   final VoidCallback onHistoryCleared;
+  final ThemeMode themeMode;
+  final Future<void> Function(ThemeMode)? onThemeModeChanged;
+  final VoidCallback? onOpenNavigation;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
 }
 
 class _SettingsPageState extends State<SettingsPage> {
-  final _url = TextEditingController();
-  final _token = TextEditingController();
-  final _tts = FlutterTts();
+  final _tts = sharedDeviceTts;
   List<Map<String, dynamic>> _voices = [];
   String _language = 'en';
   String _selectedVoice = '';
@@ -40,8 +44,6 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void initState() {
     super.initState();
-    _url.text = widget.api.baseUrl;
-    _token.text = widget.api.token;
     _language = widget.language;
     _loadPreferences();
   }
@@ -49,25 +51,14 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void didUpdateWidget(covariant SettingsPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.api != widget.api) {
-      _url.text = widget.api.baseUrl;
-      _token.text = widget.api.token;
-    }
-    if (oldWidget.language != widget.language) {
-      _language = widget.language;
-    }
-  }
-
-  @override
-  void dispose() {
-    _url.dispose();
-    _token.dispose();
-    super.dispose();
+    if (oldWidget.api != widget.api) _loadPreferences();
+    if (oldWidget.language != widget.language) _language = widget.language;
   }
 
   Future<void> _loadPreferences() async {
     try {
-      final rate = await ApiService.readPreference('voice_speed', fallback: '.48');
+      final rate =
+          await ApiService.readPreference('voice_speed', fallback: '.48');
       final voice = await ApiService.readPreference(ApiService.storageVoiceKey);
       if (voice.isNotEmpty) {
         final parsed = jsonDecode(voice) as Map<String, dynamic>;
@@ -78,40 +69,29 @@ class _SettingsPageState extends State<SettingsPage> {
       final available = await _tts.getVoices;
       _voices = (available as List<dynamic>? ?? const [])
           .whereType<Map<dynamic, dynamic>>()
-          .map((voice) => voice.map((key, value) => MapEntry(key.toString(), value)))
+          .map((voice) =>
+              voice.map((key, value) => MapEntry(key.toString(), value)))
           .toList();
-      if (widget.api.isConfigured) {
-        final settings = await widget.api.settings();
-        _language = settings['language'] as String? ?? _language;
-        _connected = true;
-        await ApiService.savePreference(ApiService.storageLanguageKey, _language);
-        widget.onLanguageChanged(_language);
-      }
+      _connected = false;
     } catch (error) {
-      if (mounted && widget.api.isConfigured) {
-        _showMessage('Backend settings could not be loaded: $error', isError: true);
-      }
+      if (mounted) _showMessage('Local preferences could not be loaded: $error',
+          isError: true);
     } finally {
       if (mounted) setState(() => _loading = false);
     }
   }
 
-  Future<void> _saveConnection() async {
+  Future<void> _testConnection() async {
     setState(() => _saving = true);
     try {
-      await ApiService.saveConnection(_url.text, _token.text);
-      final api = await ApiService.load();
-      widget.onConnectionChanged(api);
-      final settings = await api.settings();
-      final language = settings['language'] as String? ?? _language;
-      await ApiService.savePreference(ApiService.storageLanguageKey, language);
+      final health = await widget.api.testConnection();
+      if (health['status'] != 'ok' || health['guest_access'] != true) {
+        throw const ApiException('The backend did not confirm guest access.');
+      }
+      widget.onConnectionChanged(widget.api);
       if (!mounted) return;
-      setState(() {
-        _connected = true;
-        _language = language;
-      });
-      widget.onLanguageChanged(language);
-      _showMessage('Secure backend connection verified.');
+      setState(() => _connected = true);
+      _showMessage('Guest backend connection verified.');
     } catch (error) {
       if (mounted) {
         setState(() => _connected = false);
@@ -122,25 +102,55 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
+  Future<void> _configureBackend() async {
+    final controller = TextEditingController(text: widget.api.baseUrl);
+    final url = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Backend URL'),
+        content: TextField(
+          controller: controller,
+          keyboardType: TextInputType.url,
+          decoration: const InputDecoration(
+            hintText: 'https://api.example.com',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, controller.text),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (url == null) return;
+    try {
+      await widget.api.configureBaseUrl(url);
+      if (mounted) {
+        setState(() => _connected = false);
+        _showMessage('Backend URL saved on this device.');
+      }
+    } catch (error) {
+      if (mounted) _showMessage(error.toString(), isError: true);
+    }
+  }
+
   Future<void> _setLanguage(String? value) async {
     if (value == null) return;
     setState(() => _language = value);
     widget.onLanguageChanged(value);
     try {
       await ApiService.savePreference(ApiService.storageLanguageKey, value);
+      _showMessage('Language saved on this device.');
     } catch (error) {
-      _showMessage('Language preference could not be saved: $error', isError: true);
-      return;
+      _showMessage('Language preference could not be saved: $error',
+          isError: true);
     }
-    if (_connected) {
-      try {
-        await widget.api.saveSettings(value);
-      } catch (error) {
-        _showMessage('Saved on this device, but the server preference failed: $error', isError: true);
-        return;
-      }
-    }
-    _showMessage(_connected ? 'Language preference saved.' : 'Language saved on this device.');
   }
 
   Future<void> _setVoice(String? value) async {
@@ -150,11 +160,15 @@ class _SettingsPageState extends State<SettingsPage> {
     final voice = {'name': pieces[0], 'locale': pieces[1]};
     try {
       await _tts.setVoice(voice);
-      await ApiService.savePreference(ApiService.storageVoiceKey, jsonEncode(voice));
+      await ApiService.savePreference(
+        ApiService.storageVoiceKey,
+        jsonEncode(voice),
+      );
       if (mounted) setState(() => _selectedVoice = value);
-      _showMessage('Device voice saved.');
+      _showMessage('Voice preference saved on this device.');
     } catch (error) {
-      _showMessage('Device voice could not be saved: $error', isError: true);
+      _showMessage('Voice preference could not be saved: $error',
+          isError: true);
     }
   }
 
@@ -168,33 +182,45 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
-  Future<void> _clearHistory() async {
-    if (!_connected) {
-      _showMessage('Connect to the backend before clearing history.', isError: true);
-      return;
+  Future<void> _setThemeMode(ThemeMode? mode) async {
+    if (mode == null || widget.onThemeModeChanged == null) return;
+    try {
+      await widget.onThemeModeChanged!(mode);
+      _showMessage('Appearance preference saved on this device.');
+    } catch (error) {
+      _showMessage('Appearance preference could not be saved: $error',
+          isError: true);
     }
-    final confirm = await showDialog<bool>(
+  }
+
+  Future<void> _clearHistory() async {
+    final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('Clear all history?'),
-        content: const Text('This removes every conversation and generated-image history on this backend. This cannot be undone.'),
+        title: const Text('Clear all local history?'),
+        content: const Text(
+          'This removes conversations and generated images stored on this device.',
+        ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
           FilledButton(
             onPressed: () => Navigator.pop(context, true),
-            style: FilledButton.styleFrom(backgroundColor: const Color(0xFF8B3040)),
             child: const Text('Clear all'),
           ),
         ],
       ),
     );
-    if (confirm != true) return;
+    if (confirmed != true) return;
     try {
       await widget.api.clearHistory();
       widget.onHistoryCleared();
-      _showMessage('Conversation and image history cleared.');
+      if (mounted) _showMessage('Local conversation and image history cleared.');
     } catch (error) {
-      _showMessage(error.toString(), isError: true);
+      if (mounted) _showMessage('History could not be cleared: $error',
+          isError: true);
     }
   }
 
@@ -211,13 +237,27 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(
-          title: const Text('Settings', style: TextStyle(fontWeight: FontWeight.w800)),
+          leading: widget.onOpenNavigation == null
+              ? null
+              : IconButton(
+                  tooltip: 'Open navigation',
+                  onPressed: widget.onOpenNavigation,
+                  icon: const Icon(Icons.menu_rounded),
+                ),
+          title: const Text(
+            'Settings',
+            style: TextStyle(fontWeight: FontWeight.w800),
+          ),
         ),
         body: _loading
             ? const Center(child: CircularProgressIndicator())
             : ListView(
                 padding: const EdgeInsets.fromLTRB(16, 4, 16, 28),
                 children: [
+                  _guestCard(),
+                  const SizedBox(height: 16),
+                  _appearanceCard(),
+                  const SizedBox(height: 16),
                   _connectionCard(),
                   const SizedBox(height: 16),
                   _voiceCard(),
@@ -225,14 +265,70 @@ class _SettingsPageState extends State<SettingsPage> {
                   _historyCard(),
                   const SizedBox(height: 16),
                   _aboutCard(),
-                  const SizedBox(height: 16),
-                  Text(
-                    'Provider API keys stay on the Python backend. This app stores only the backend URL and access token in Android secure storage.',
-                    style: TextStyle(color: Colors.white.withOpacity(.55), height: 1.45, fontSize: 12),
-                  ),
                 ],
               ),
       );
+
+  Widget _guestCard() => Card(
+        child: ListTile(
+          leading: Icon(
+            Icons.person_outline_rounded,
+            color: Theme.of(context).colorScheme.primary,
+          ),
+          title: const Text('Guest mode'),
+          subtitle: const Text(
+            'No sign-in required. Your history remains on this device.',
+          ),
+        ),
+      );
+
+  Widget _appearanceCard() {
+    final colors = Theme.of(context).colorScheme;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(17),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.palette_outlined, color: colors.primary),
+                const SizedBox(width: 10),
+                const Text(
+                  'Appearance',
+                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Choose dark mode, light mode, or follow your device.',
+              style: TextStyle(
+                color: colors.onSurface.withValues(alpha: .64),
+                height: 1.4,
+                fontSize: 12,
+              ),
+            ),
+            const SizedBox(height: 12),
+            DropdownButtonFormField<ThemeMode>(
+              value: widget.themeMode,
+              decoration: const InputDecoration(labelText: 'Theme'),
+              items: const [
+                DropdownMenuItem(value: ThemeMode.dark, child: Text('Dark')),
+                DropdownMenuItem(value: ThemeMode.light, child: Text('Light')),
+                DropdownMenuItem(
+                  value: ThemeMode.system,
+                  child: Text('Use device setting'),
+                ),
+              ],
+              onChanged:
+                  widget.onThemeModeChanged == null ? null : _setThemeMode,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   Widget _connectionCard() => Card(
         child: Padding(
@@ -242,53 +338,74 @@ class _SettingsPageState extends State<SettingsPage> {
             children: [
               Row(
                 children: [
-                  const Icon(Icons.security_rounded, color: Color(0xFF75D4FF)),
+                  Icon(
+                    Icons.cloud_outlined,
+                    color: Theme.of(context).colorScheme.primary,
+                  ),
                   const SizedBox(width: 10),
                   const Expanded(
-                    child: Text('Backend connection', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+                    child: Text(
+                      'AI backend',
+                      style:
+                          TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+                    ),
                   ),
                   Icon(
                     _connected ? Icons.check_circle_rounded : Icons.cloud_off_rounded,
-                    color: _connected ? const Color(0xFF72D6B2) : Colors.white38,
+                    color: _connected
+                        ? const Color(0xFF72D6B2)
+                        : Theme.of(context)
+                            .colorScheme
+                            .onSurface
+                            .withValues(alpha: .38),
                   ),
                 ],
               ),
-              const SizedBox(height: 14),
-              TextField(
-                controller: _url,
-                keyboardType: TextInputType.url,
-                autocorrect: false,
-                decoration: const InputDecoration(
-                  labelText: 'Backend URL',
-                  hintText: 'https://your-server.example.com',
-                ),
-              ),
-              const SizedBox(height: 11),
-              TextField(
-                controller: _token,
-                obscureText: true,
-                autocorrect: false,
-                enableSuggestions: false,
-                decoration: const InputDecoration(
-                  labelText: 'Backend access token',
-                  hintText: 'Configured on the Python server',
+              const SizedBox(height: 12),
+              Text(
+                widget.api.baseUrl.isEmpty
+                    ? 'No backend URL is configured.'
+                    : widget.api.baseUrl,
+                style: TextStyle(
+                  color: Theme.of(context)
+                      .colorScheme
+                      .onSurface
+                      .withValues(alpha: .75),
                 ),
               ),
               const SizedBox(height: 8),
               Text(
-                'Use HTTPS outside local development. Never enter Gemini, OpenAI, or image-provider keys here.',
-                style: TextStyle(color: Colors.white.withOpacity(.55), fontSize: 12, height: 1.4),
-              ),
-              const SizedBox(height: 14),
-              SizedBox(
-                width: double.infinity,
-                child: FilledButton.icon(
-                  onPressed: _saving ? null : _saveConnection,
-                  icon: _saving
-                      ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-                      : const Icon(Icons.link_rounded),
-                  label: Text(_saving ? 'Connecting…' : 'Save and test connection'),
+                'Provider keys stay on the backend. A production HTTPS backend is required for AI features.',
+                style: TextStyle(
+                  color: Theme.of(context)
+                      .colorScheme
+                      .onSurface
+                      .withValues(alpha: .55),
+                  fontSize: 12,
+                  height: 1.4,
                 ),
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: _configureBackend,
+                    icon: const Icon(Icons.edit_outlined),
+                    label: const Text('Configure URL'),
+                  ),
+                  FilledButton.icon(
+                    onPressed: _saving ? null : _testConnection,
+                    icon: _saving
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.link_rounded),
+                    label: Text(_saving ? 'Testing…' : 'Test connection'),
+                  ),
+                ],
               ),
             ],
           ),
@@ -310,17 +427,24 @@ class _SettingsPageState extends State<SettingsPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Row(
+            Row(
               children: [
-                Icon(Icons.record_voice_over_rounded, color: Color(0xFF75D4FF)),
-                SizedBox(width: 10),
-                Text('Voice and language', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+                Icon(
+                  Icons.record_voice_over_rounded,
+                  color: Theme.of(context).colorScheme.primary,
+                ),
+                const SizedBox(width: 10),
+                const Text(
+                  'Voice and language',
+                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+                ),
               ],
             ),
             const SizedBox(height: 15),
             DropdownButtonFormField<String>(
               value: _language,
-              decoration: const InputDecoration(labelText: 'Assistant language'),
+              decoration:
+                  const InputDecoration(labelText: 'Assistant language'),
               items: const [
                 DropdownMenuItem(value: 'en', child: Text('English')),
                 DropdownMenuItem(value: 'ta', child: Text('Tamil')),
@@ -330,8 +454,11 @@ class _SettingsPageState extends State<SettingsPage> {
             const SizedBox(height: 12),
             DropdownButtonFormField<String>(
               value: selectedExists ? _selectedVoice : null,
-              decoration: const InputDecoration(labelText: 'Device speech voice'),
-              hint: Text(voices.isEmpty ? 'No matching system voices' : 'System default'),
+              decoration:
+                  const InputDecoration(labelText: 'Device speech voice'),
+              hint: Text(
+                voices.isEmpty ? 'No matching system voices' : 'System default',
+              ),
               items: voices
                   .map(
                     (voice) => DropdownMenuItem(
@@ -350,7 +477,11 @@ class _SettingsPageState extends State<SettingsPage> {
             Row(
               children: [
                 const Expanded(child: Text('Speech speed')),
-                Text('${(_speechRate * 100).round()}%', style: const TextStyle(color: Color(0xFF9CCFF1))),
+                Text(
+                  '${(_speechRate * 100).round()}%',
+                  style:
+                      TextStyle(color: Theme.of(context).colorScheme.primary),
+                ),
               ],
             ),
             Slider(
@@ -376,39 +507,61 @@ class _SettingsPageState extends State<SettingsPage> {
                 children: [
                   Icon(Icons.delete_sweep_outlined, color: Color(0xFFFF9AA4)),
                   SizedBox(width: 10),
-                  Text('Data and memory', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+                  Text(
+                    'Local data',
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+                  ),
                 ],
               ),
               const SizedBox(height: 8),
               Text(
-                'Conversation and image history are stored on your configured Python backend and shared with the desktop when both use the same data folder.',
-                style: TextStyle(color: Colors.white.withOpacity(.62), height: 1.45, fontSize: 12),
+                'Clear conversations and generated images stored on this device.',
+                style: TextStyle(
+                  color: Theme.of(context)
+                      .colorScheme
+                      .onSurface
+                      .withValues(alpha: .62),
+                  height: 1.45,
+                  fontSize: 12,
+                ),
               ),
               const SizedBox(height: 12),
               OutlinedButton.icon(
                 onPressed: _clearHistory,
                 icon: const Icon(Icons.delete_outline_rounded),
-                label: const Text('Clear all conversation and image history'),
-                style: OutlinedButton.styleFrom(foregroundColor: const Color(0xFFFF9AA4)),
+                label: const Text('Clear local history'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: const Color(0xFFFF9AA4),
+                ),
               ),
             ],
           ),
         ),
       );
 
-  Widget _aboutCard() => const Card(
+  Widget _aboutCard() => Card(
         child: Padding(
-          padding: EdgeInsets.all(17),
+          padding: const EdgeInsets.all(17),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('MITHU AI BOT', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
-              SizedBox(height: 6),
-              Text('Mobile companion · Version 1.0.0'),
-              SizedBox(height: 4),
+              const Text(
+                'MITHU AI BOT',
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+              ),
+              const SizedBox(height: 6),
+              const Text('Mobile guest app · Version 1.0.0'),
+              const SizedBox(height: 4),
               Text(
-                'AI responses and image generation use the providers configured by the backend. Provider usage may incur separate charges.',
-                style: TextStyle(color: Colors.white60, height: 1.45, fontSize: 12),
+                'AI and image-provider usage may have quotas or incur charges according to the backend provider account.',
+                style: TextStyle(
+                  color: Theme.of(context)
+                      .colorScheme
+                      .onSurface
+                      .withValues(alpha: .6),
+                  height: 1.45,
+                  fontSize: 12,
+                ),
               ),
             ],
           ),
